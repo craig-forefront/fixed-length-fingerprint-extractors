@@ -117,11 +117,12 @@ Failures and warnings:
                                 that is missing or was refused
         build_warnings.txt      images that look different from the ridge
                                 polarity they were taken to have, .mnt files
-                                without a header, and .mnt files without the
-                                comment line of the extraction that hold
-                                fewer minutiae than their first line says
-                                (one that ends with that line is refused:
-                                the line is read where a minutia belongs)
+                                without a header, and .mnt files that hold
+                                fewer minutiae than their first line says,
+                                with or without the comment line of the
+                                extraction (which is never read as a
+                                minutia): the minutiae that are there are
+                                stored, as the training reads them
 
     A log without lines is not kept. The exit status is 0, or 1 if any file
     has a line in the failures log (the table is written all the same), or 2
