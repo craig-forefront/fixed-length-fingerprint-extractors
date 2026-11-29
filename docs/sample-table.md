@@ -406,12 +406,11 @@ progress bar goes to standard error.
   ```
 
 - `build_warnings.txt`: images that look different from the ridge polarity they were taken to have, `.mnt` files
-  without a header, and `.mnt` files without the comment line of the extraction that hold fewer minutiae than
-  their first line says (`the first line of the .mnt file announces 50 minutiae, and 46 could be read`). A `.mnt`
-  file that ends with that comment line, as the extraction writes it, and announces more minutiae than it holds
-  is refused instead: `null minutiae: the .mnt file cannot be read (ValueError: could not convert string to
-  float: '#')` in `build_failures.txt`. (Both run, on two `.mnt` files whose first line was changed from 46 to
-  50.)
+  without a header, and `.mnt` files that hold fewer minutiae than their first line says (`the first line of the
+  .mnt file announces 50 minutiae, and 46 could be read`), whether or not they end with the comment line of the
+  extraction. That line is never read as a minutia: the row gets the minutiae that are there, the ones that a
+  training without a table reads from the file. (Run on two `.mnt` files whose first line was changed from 46 to
+  50, one with the comment line and one without.)
 
 At its end a build with failures prints the first ten of them and what the two kinds of lines mean.
 
@@ -844,6 +843,10 @@ images in subdirectories and the `.mnt` files in one flat directory, every row g
   (subject 25, impression 0), ...` as the last line. A file for which OpenCV returns nothing at all (most files
   that are no image) is named there by its path alone, not by its row, where a worker process of the training
   loads it; the start names both (read in the notes of the work on the table).
+- **A `.mnt` file that holds fewer minutiae than its first line says.** Both modes train with the minutiae that
+  are there, with or without the comment line of the extraction, which is never read as a minutia. Only the
+  builder names such a file, in `build_warnings.txt`: a training without a table reads its `.mnt` files while it
+  trains, and says nothing about them.
 - **The memory of the table in every process.** Every GPU process holds the arrays of the whole table and an
   identifier object per row (read in the script). Its forked worker processes share them; a worker that is started
   in another way (the default of Python on Linux from 3.14 on, by its documentation) gets a copy, and the start
@@ -1137,7 +1140,10 @@ every part through it, the training stops when its table was replaced during its
 refuses a table without rows, and the builder refuses empty option texts and does not read a log that is no
 regular file; then the training looks at the parts alone when it compares the table at its path with the one
 that it read, and `--check` counts files that a build recorded as lists. The runs made with these changes are
-marked *review* in the table.
+marked *review* in the table. After this document, `read_mnt_file` was changed so that a line that starts with
+`#` ends the minutiae of a `.mnt` file. The one run whose outcome that changes was made again, without and with
+the change, on another machine (4 cores, no GPU, Python 3.13.18, PyTorch 2.15.0, numpy 2.5.4, pyarrow 26.0.1,
+`PYTHONPATH` set to the repository); it is marked *fix* in the table.
 
 | Section | What | Run? |
 |---------|------|------|
@@ -1149,7 +1155,7 @@ marked *review* in the table.
 | 4 | The lines that read the rows of a whole table; pandas and pyarrow on the directory of a table with both logs and of one without | **Run** *later*, with pandas 3.1.1: the rows; the directory with logs refused as quoted, the one without read |
 | 4 | What a reader refuses | **Run** for the cases of the troubleshooting (a part missing, a directory without parts, three copies of a part with one byte changed) and for every byte of one part changed once on its own. The other rules are covered by the tests of the format (`tests/test_sample_table.py`), not by runs of this document |
 | 5 | Builds from a directory (the twelve files, a manifest, `--ridges auto`) and from a sample list (the fourteen files, `--assume_ppi 500`, and without a resolution option: exit status 1); `--workers 2` and `4` | **Run** |
-| 5 | Builds with a minutiae directory: `.mnt` files that are accepted (the forty files from the directory and from a sample list, and 800 and 8,000 files in the measurements), three of them missing (exit status 1), other resolution options than the extraction (refused) and the same with `--allow_other_extraction_settings`, a minutiae directory without `.mnt` files; a table into a directory whose parents did not exist; the output into a pipe that was closed early, with and without `PYTHONUNBUFFERED=1`; two `.mnt` files whose first line announces 50 of their 46 minutiae, with and without the comment line of the extraction | **Run.** The `.mnt` files were written by the function of the extraction with 46 minutiae per image drawn at random. The two with 50 *later*: exit status 1, the one with the comment line refused, the other a warning |
+| 5 | Builds with a minutiae directory: `.mnt` files that are accepted (the forty files from the directory and from a sample list, and 800 and 8,000 files in the measurements), three of them missing (exit status 1), other resolution options than the extraction (refused) and the same with `--allow_other_extraction_settings`, a minutiae directory without `.mnt` files; a table into a directory whose parents did not exist; the output into a pipe that was closed early, with and without `PYTHONUNBUFFERED=1`; two `.mnt` files whose first line announces 50 of their 46 minutiae, with and without the comment line of the extraction | **Run.** The `.mnt` files were written by the function of the extraction with 46 minutiae per image drawn at random. The two with 50 *later*: exit status 1, the one with the comment line refused, the other a warning. *Fix*: two such files among eight example images (4 fingers with 2 images, `--ppi 500`, 46 minutiae each). Without the change, the build as before; a training without a table stopped in its first epoch with exit status 1 and `ValueError: could not convert string to float: '#'` as the last line, which names no file; one from the table was refused at its start for the row with null minutiae. With it, exit status 0, both files stored with their 46 minutiae and named in the warnings log; the two trainings, seeded as in section 7 (one epoch, `--batch_size 4`, `--validation_split 0`), ended with status 0 and wrote the same `model.pyt`, `best_model.pyt` and `log.json` byte for byte |
 | 5 | Refusals of the builder: names that do not fit, two files with one pair of numbers, an output directory that exists, a table inside the image directory, no image that loads | **Run** |
 | 5 | A build of 3,000 files interrupted after 4 seconds by the signals of Ctrl-C (SIGINT), of `kill` (SIGTERM) and of a closed terminal (SIGHUP) | **Run** *later* (`timeout --preserve-status`): exit status 130, 143 and 129, each with the line that the build did not finish, the `KeyboardInterrupt` traceback after SIGINT only; no table and no temporary directory left |
 | 5 | A `.mnt` file that is refused for another size or polarity; a sample list with quoted paths, further columns, or a path that leaves the image directory; JPEG files | Not run for this document. The tests of the builder cover them |

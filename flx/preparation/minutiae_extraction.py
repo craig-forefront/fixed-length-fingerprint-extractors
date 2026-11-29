@@ -29,7 +29,9 @@ imported when the first extractor is made.
     its default settings is in the file, and the minutiae cannot be filtered
     by score afterwards.
     Readers take the number of minutiae from line 1 and ignore what follows
-    the minutiae.
+    the minutiae. A line that starts with # ends the minutiae for them, so a
+    file that holds fewer minutiae than line 1 says gives those that are
+    there (read_mnt_file in flx/data/fingerflow_minutia_loader.py).
 
     A .mnt file is written under a temporary name and renamed when it is
     complete, so a file with the name .mnt is always a finished one.

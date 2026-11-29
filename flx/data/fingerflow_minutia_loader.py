@@ -9,6 +9,8 @@ them to minutia maps for DeepPrint training.
     Line 2: <image_width> <image_height>
     Lines 3+: <x> <y> <angle_radians> [<class_index> [<direction_confidence>]]
     What follows the minutiae (a comment line of extract_minutiae.py) is not read.
+    A line that starts with # ends the minutiae, also in a file that holds
+    fewer of them than its first line announces (see read_mnt_file).
 
 The image size is that of the image the minutiae were extracted from, and it
 can differ from file to file (different sensors). extract_minutiae.py resamples
@@ -53,6 +55,16 @@ def read_mnt_file(filepath: str) -> tuple[np.ndarray, np.ndarray, tuple[int, int
         - locations: np.ndarray of shape (N, 2) with (x, y) coordinates
         - orientations: np.ndarray of shape (N,) with angles in radians
         - (width, height): Original image dimensions
+
+    The minutiae are the lines after the header, at most as many as the
+    first line announces. A line that starts with # ends them and is never
+    read as a minutia. extract_minutiae.py writes such a line after the last
+    minutia, so in a file that holds fewer minutiae than it announces, the
+    comment line stands where the next minutia is looked for: the file gives
+    the minutiae that are there, as a file without the comment line does.
+    scripts/build_sample_table.py stores the same minutiae and names such a
+    file in its warnings log. The training reads the files while it trains
+    and does not name them.
     """
     with open(filepath, 'r') as f:
         lines = f.readlines()
@@ -67,11 +79,14 @@ def read_mnt_file(filepath: str) -> tuple[np.ndarray, np.ndarray, tuple[int, int
     if num_minutiae == 0:
         return np.array([]).reshape(0, 2), np.array([]), (width, height)
 
-    # Parse minutiae
+    # Parse minutiae, up to the comment line if it comes before the last
+    # announced one
     locs = []
     oris = []
     for line in lines[2:2 + num_minutiae]:
         parts = line.strip().split()
+        if parts and parts[0].startswith('#'):
+            break
         if len(parts) >= 3:
             x, y, angle = float(parts[0]), float(parts[1]), float(parts[2])
             locs.append((x, y))
