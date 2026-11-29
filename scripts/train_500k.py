@@ -99,7 +99,10 @@ Other file names, gaps and uneven sets (a sample table):
     files that changed after the table was built, stop the run at once.
     A table that is replaced at its path while a process reads and checks it
     stops that process as well: every process reads the table by itself.
-    With several GPUs only the first process prints what the start prints.
+    With several GPUs the processes also compare the checksums of the tables
+    that they read as soon as they are connected, before the first step, and
+    all of them stop if these differ. Only the first process prints what the
+    start prints.
 
     A model that was trained from a table is loaded with
     load_trained_model(output_dir, dataset_dir, samples=TABLE), where TABLE
@@ -298,7 +301,7 @@ from flx.extractor.fixed_length_extractor import (
 from flx.image_processing.augmentation import RandomPoseTransform, RandomQualityTransform
 from flx.image_processing.binarization import LazilyAllocatedBinarizer
 from flx.models.learning_rate import SCHEDULES, LearningRateConfig
-from flx.models.model_training import TrainingLog
+from flx.models.model_training import SampleTablesDifferError, TrainingLog
 from flx.models import torch_helpers
 from flx.setup.paths import get_best_model_file, get_newest_model_file
 from flx.models.deep_print_loss import LossWeights
@@ -1199,16 +1202,19 @@ def check_table_was_not_replaced(samples_dir: str, before: tuple | None) -> None
     Raises SampleTableError if the directory at samples_dir, or the parts in
     it, are not those of `before` (directory_identity before the table was
     read), or there is no directory. Every process of a training reads the
-    table by itself, and nothing compares what they read: a table that is
-    replaced at its path while the processes start can give them two tables,
-    whether the old directory is renamed away and a new one renamed into its
-    place (as the builder publishes a table), or removed and another one
-    copied to the path, or its parts are written again. Each process calls
-    this when its checks are over. Files of the directory that are no part,
-    such as a log or the settings files of a first process whose --output_dir
-    is the directory of the table, do not count; a part whose permissions,
-    times or links were changed (chmod, touch, a hard link) counts as
-    replaced.
+    table by itself: a table that is replaced at its path while the processes
+    start can give them two tables, whether the old directory is renamed away
+    and a new one renamed into its place (as the builder publishes a table),
+    or removed and another one copied to the path, or its parts are written
+    again. Each process calls this when its checks are over, so it finds a
+    table that was replaced during its own start. One that is replaced after
+    a process ended its checks and before another began to read is found
+    when the processes are connected: then they compare the checksums of
+    what they read (train_model, describe_tables_that_differ). Files of the
+    directory that are no part, such as a log or the settings files of a
+    first process whose --output_dir is the directory of the table, do not
+    count; a part whose permissions, times or links were changed (chmod,
+    touch, a hard link) counts as replaced.
     """
     if before is None or directory_identity(samples_dir) == before:
         return
@@ -1220,6 +1226,31 @@ def check_table_was_not_replaced(samples_dir: str, before: tuple | None) -> None
         "itself, so they could have read different tables. Start the training again. To train "
         "from a new table, build it into a new directory and give that one, instead of putting "
         "it in the place of a table that a training reads."
+    )
+
+
+def describe_tables_that_differ(samples_dir: str, error: SampleTablesDifferError) -> str:
+    """
+    The message of a training whose processes did not all read the same
+    table. As soon as the processes of a training on several GPUs are
+    connected, before the first step, train_model compares the checksums of
+    the rows that they read, and raises SampleTablesDifferError if these
+    differ. Each process found the table unchanged during its own start
+    (check_table_was_not_replaced), so another table was put at the path
+    after one process had read and checked the table there and before
+    another began to read, or, with several machines, the path holds
+    different tables on them.
+    """
+    return (
+        f"The sample table {samples_dir} was replaced while the training started: its processes "
+        "did not all read the same table. Every process of a training reads the table by itself, "
+        "and the rows that the processes of this one read have different checksums "
+        f"(samples_sha256): {error.by_rank()}. That happens when another table is put at that "
+        "path after one process has read and checked the table there and before another begins "
+        "to read; with several machines, also when the path holds different tables on them. "
+        "Nothing was trained. Start the training again. To train from a new table, build it into "
+        "a new directory and give that one, instead of putting it in the place of a table that a "
+        "training reads."
     )
 
 
@@ -2393,6 +2424,7 @@ def _start_from_samples(
         model_type=model_type,
         log_path=log_path,
         epochs_before=epochs_before,
+        samples_sha256=table.checksum,
     )
 
 
@@ -2413,7 +2445,13 @@ def train_from_samples(
     check, and each one stops by itself with the exit status 2 and the reason
     if the table or its files cannot be used, or if the table was replaced at
     its path during the start. What the start prints is printed by the first
-    process only.
+    process only. Once the processes are connected, before the first step,
+    they compare the checksums of the tables that they read (train_model),
+    and if these differ every process stops with the exit status 2 and the
+    reason as well: a table can be replaced after one process ended its
+    start and before another began to read. --output_dir then holds no more
+    than it held when the first process ended its start (for a new training
+    the two settings files that it stored, see _run_training).
     """
     # Options that were not given are None and take the value from the config
     try:
@@ -2438,7 +2476,16 @@ def train_from_samples(
     except SampleTableError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         sys.exit(2)
-    _run_training(args=args, learning_rate=learning_rate, first_process=first_process, **training)
+    try:
+        _run_training(
+            args=args, learning_rate=learning_rate, first_process=first_process, **training
+        )
+    except SampleTablesDifferError as error:
+        # Every process refuses in the same moment. torchrun starts them with
+        # their output unbuffered (python -u), where print writes the text and
+        # the end of the line apart: one write keeps their lines apart.
+        sys.stderr.write(f"ERROR: {describe_tables_that_differ(args.samples, error)}\n")
+        sys.exit(2)
 
 
 def main():
@@ -2824,6 +2871,7 @@ def _run_training(
     log_path: str,
     epochs_before: int,
     first_process: bool,
+    samples_sha256: str | None = None,
 ) -> None:
     """
     The end of main(), the same with and without a sample table: stores the
@@ -2833,6 +2881,15 @@ def _run_training(
 
     log_path is log.json in --output_dir and epochs_before the number of
     epochs that it held when the script started.
+
+    samples_sha256 is the checksum of the rows of the sample table in table
+    mode, None without a table. Only then is it handed to the model: the
+    processes of a training on several GPUs compare it as soon as they are
+    connected, and if they read different tables, fit raises
+    SampleTablesDifferError in every process before anything more is
+    written to --output_dir (for a new training, the first process has
+    stored the two settings files there already, and the next start writes
+    them again). Without a table fit is called as it always was.
     """
     # The settings are stored only now, after all checks: a start that was
     # refused leaves nothing behind that looks like a training. Those of a
@@ -2852,6 +2909,8 @@ def _run_training(
             return 0
         return len(TrainingLog(log_path)) - epochs_before
 
+    # Without a table, fit gets no keyword that it did not get before
+    from_a_table = {} if samples_sha256 is None else {"samples_sha256": samples_sha256}
     try:
         extractor.fit(
             fingerprints=image_dataset,
@@ -2863,6 +2922,7 @@ def _run_training(
             out_dir=args.output_dir,
             patience=args.patience,
             learning_rate=learning_rate,
+            **from_a_table,
         )
     finally:
         # Also when the run is stopped or fails after it trained an epoch

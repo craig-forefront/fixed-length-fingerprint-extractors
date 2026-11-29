@@ -335,6 +335,65 @@ def _validate(
     return result.get_equal_error_rate()
 
 
+class SampleTablesDifferError(RuntimeError):
+    """
+    The processes of a training on several GPUs did not all read the same
+    sample table: the checksums of the rows that they read (samples_sha256
+    of train_model) differ. `checksums` holds the checksum of every
+    process, in the order of their ranks.
+    """
+
+    def __init__(self, checksums: list[str]):
+        self.checksums = list(checksums)
+        super().__init__(
+            "The processes of this training did not all read the same sample table: the rows "
+            f"that they read have different checksums (samples_sha256): {self.by_rank()}."
+        )
+
+    def by_rank(self) -> str:
+        """
+        Every checksum with the ranks of the processes that read it, in the
+        order of their first rank: "a for rank 0, b for rank 1", or with more
+        processes "a for ranks 0 to 3 and 6, b for ranks 4 and 5".
+        """
+        ranks = {}
+        for rank, checksum in enumerate(self.checksums):
+            ranks.setdefault(checksum, []).append(rank)
+        return ", ".join(f"{checksum} for {_ranks(of)}" for checksum, of in ranks.items())
+
+
+def _ranks(ranks: list[int]) -> str:
+    """'rank 4', 'ranks 0 and 2', 'ranks 0 to 3 and 6': three or more ranks in a row as a range."""
+    runs = []
+    for rank in ranks:
+        if runs and rank == runs[-1][-1] + 1:
+            runs[-1].append(rank)
+        else:
+            runs.append([rank])
+    parts = []
+    for run in runs:
+        parts += [f"{run[0]} to {run[-1]}"] if len(run) > 2 else [str(rank) for rank in run]
+    named = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+    return ("rank " if len(ranks) == 1 else "ranks ") + named
+
+
+def _check_the_processes_read_the_same_table(samples_sha256: str) -> None:
+    """
+    Sends samples_sha256 to every other process of the training and receives
+    theirs. If they are not all the same, it destroys the process group and
+    raises SampleTablesDifferError. Every process receives the checksums of
+    all, so each one comes to the same result by itself, and none waits for
+    another that has stopped.
+    """
+    import torch.distributed as dist
+
+    checksums = [None] * get_world_size()
+    dist.all_gather_object(checksums, samples_sha256)
+    if len(set(checksums)) > 1:
+        cleanup_distributed()
+        raise SampleTablesDifferError(checksums)
+
+
 def _copy_to_best_model(model_path: str, best_model_path: str) -> None:
     """
     Copies model.pyt to best_model.pyt. Under a temporary name first: a crash
@@ -382,6 +441,7 @@ def train_model(
     patience: int = 0,
     use_amp: bool = True,
     learning_rate: LearningRateConfig | None = None,
+    samples_sha256: str | None = None,
 ) -> None:
     """
     Trains model for num_iter and saves results (training log and model parameters)
@@ -415,8 +475,21 @@ def train_model(
                  a training is resumed with the same num_epochs, training set
                  and batch size, and all processes of a multi-GPU training use
                  the same learning rate.
+        samples_sha256: The checksum of the rows of the sample table from
+                 which this process read the training set (samples_sha256 in
+                 the settings of scripts/train_500k.py); None (the default)
+                 for a training set that was not read from a table. Every
+                 process of a multi-GPU training reads the table by itself.
+                 As soon as the processes are connected, before anything is
+                 written to out_dir, they exchange their checksums, and if
+                 these are not all the same, every process raises
+                 SampleTablesDifferError. With None nothing is exchanged.
 
     Raises:
+        SampleTablesDifferError: With several processes and samples_sha256,
+                 the processes read different tables. Raised in every
+                 process, after the process group was destroyed; out_dir is
+                 as it was when train_model was called.
         TrainingDivergedError: The loss of a batch is not a finite number, or
                  it is far higher than at the start. model.pyt is then still
                  the end of the last completed epoch.
@@ -433,6 +506,11 @@ def train_model(
         learning_rate = LearningRateConfig()
     # Initialize distributed training if available
     setup_distributed()
+    # The processes of a training from a sample table read the table each by
+    # itself. Now that they are connected, they compare what they read:
+    # before the log or a model file is written, and before the first step.
+    if samples_sha256 is not None and is_distributed():
+        _check_the_processes_read_the_same_table(samples_sha256)
 
     if is_main_process():
         print(f"Using device {get_device()}")
