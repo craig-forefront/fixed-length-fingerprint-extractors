@@ -55,6 +55,13 @@ def read_mnt_file(filepath):
         - locations: np.ndarray shape (N, 2) with (x, y) float32
         - orientations: np.ndarray shape (N,) float32, angles in radians
         - (width, height): original image dimensions
+
+    The minutiae are the lines after the header, at most as many as the
+    first line announces. A line that starts with # ends them and is never
+    read as a minutia, as in read_mnt_file of the training
+    (flx/data/fingerflow_minutia_loader.py): a file that holds fewer minutiae
+    than it announces and ends with the comment line of
+    scripts/extract_minutiae.py gives the minutiae that are there.
     """
     with open(filepath, 'r') as f:
         lines = f.readlines()
@@ -71,6 +78,8 @@ def read_mnt_file(filepath):
     locs, oris = [], []
     for line in lines[2:2 + num_minutiae]:
         parts = line.strip().split()
+        if parts and parts[0].startswith('#'):
+            break
         if len(parts) >= 3:
             locs.append((float(parts[0]), float(parts[1])))
             oris.append(float(parts[2]))
