@@ -1075,6 +1075,10 @@ One text file per image, written by `scripts/extract_minutiae.py`:
   `# source 826x1274 at 1000 ppi (manifest), ridges dark (argument), prepared 413x637`. The loaders do not read
   it; `scripts/build_sample_table.py` compares its source size and ridge polarity with those of the build
   ([sample-table.md](sample-table.md#building-a-table)).
+- The loaders read at most as many minutiae as the first line says, and a line that starts with `#` ends them.
+  A file that holds fewer minutiae than its first line says (one that was edited after the extraction, for
+  example) gives those that are there, with or without the last line. The training does not name such a file;
+  the builder of a sample table names it in its warnings log.
 - A file is written under a temporary name and renamed when it is complete, so a file with the ending `.mnt`
   is always a finished one.
 

@@ -25,9 +25,11 @@ from os.path import dirname, join
 import cv2
 import numpy as np
 import pytest
+import torch
 from PIL import Image
 
-from flx.data.fingerflow_minutia_loader import read_mnt_file
+from flx.data.fingerflow_minutia_loader import FingerFlowMinutiaMapLoader, read_mnt_file
+from flx.data.sample_table_loader import SampleTable, SampleTableMinutiaMapLoader
 from flx.preparation import sample_table
 from flx.preparation.sample_table import (
     PPI_ORIGINS,
@@ -1112,7 +1114,7 @@ def info_of(tmp_path, name: str = "1_2.png"):
         ("no text", ["the .mnt file cannot be read (UnicodeDecodeError"]),
         ("a directory", ["the .mnt file cannot be read (IsADirectoryError"]),
         ("three numbers", ["the .mnt file cannot be read (ValueError"]),
-        ("count above the rows", ["the .mnt file cannot be read (ValueError"]),
+        ("count above the rows, other polarity", ["names light ridges, and this build took"]),
         ("not a number", ["2 of the 3 minutiae", "is minutia 2 (100.0 nan 6.0)"]),
         ("infinite", ["1 of the 3 minutiae", "is minutia 3 (63.75 80.0 inf)"]),
         ("too large for 32 bits", ["1 of the 3 minutiae", "is minutia 1 (inf 20.25 0.5)"]),
@@ -1142,8 +1144,11 @@ def test_a_mnt_file_that_is_refused_leaves_its_image_in_the_table_without_minuti
         "other source height": good.replace("source 144x200", "source 144x400"),
         "no .mnt file": "These are no minutiae.\nNot at all.\n",
         "three numbers": good.replace("144 200\n", "144 200 3\n"),
-        # The comment line is then read as the fourth minutia
-        "count above the rows": good.replace("3\n", "4\n", 1),
+        # A file that announces more minutiae than it holds is accepted with
+        # those it holds, but its comment line is compared all the same
+        "count above the rows, other polarity": good.replace("3\n", "4\n", 1).replace(
+            "ridges dark (argument)", "ridges light (argument)"
+        ),
         "not a number": good.replace("150.0000", "nan").replace("3.141593", "NaN"),
         "infinite": good.replace("3.141593", "inf"),
         "too large for 32 bits": good.replace("10.5000", "1e39"),
@@ -1266,20 +1271,55 @@ def test_a_mnt_file_without_the_comment_of_the_extraction_is_accepted_by_its_hea
 def test_fewer_minutiae_than_a_mnt_file_announces_are_stored_and_named(
     builder, monkeypatch, tmp_path
 ):
+    """
+    With the comment line of the extraction and without it: the comment line
+    is never read as a minutia, and the minutiae that are there are stored as
+    the training without a table reads them.
+    """
     write_pair(tmp_path)
-    # Five are announced and three are there (with a comment line the file could not be read)
+    for name in ("1_3.png", "1_5.png"):
+        save(tmp_path / "images" / name, ridge_image(200, 144))
+    save(tmp_path / "images" / "1_4.png")
+    # Five are announced and three are there, without the comment line and with it
     text = mnt_text(info_of(tmp_path), comment=False).replace("3\n", "5\n", 1)
-    path = write_mnt(tmp_path / "minutiae" / "1_2.mnt", text)
-    save(tmp_path / "images" / "1_3.png")
+    write_mnt(tmp_path / "minutiae" / "1_2.mnt", text)
+    text = mnt_text(info_of(tmp_path, "1_3.png")).replace("3\n", "5\n", 1)
+    assert text.splitlines()[5].startswith("# source ")  # where the fourth minutia is looked for
+    write_mnt(tmp_path / "minutiae" / "1_3.mnt", text)
     # No row of the file has three values: read_mnt_file returns another shape for it
-    write_mnt(tmp_path / "minutiae" / "1_3.mnt", "2\n128 160\n10 20\n30 40\n")
+    write_mnt(tmp_path / "minutiae" / "1_4.mnt", "2\n128 160\n10 20\n30 40\n")
+    # Two are announced, and the comment line follows the header
+    text = mnt_text(info_of(tmp_path, "1_5.png"), minutiae=[]).replace("0\n", "2\n", 1)
+    write_mnt(tmp_path / "minutiae" / "1_5.mnt", text)
     assert build(builder, monkeypatch, tmp_path, "--minutiae_dir", tmp_path / "minutiae") == 0
+
     samples = read_samples(tmp_path / "table")
-    assert samples.minutiae_of(1).tobytes() == stored_minutiae(path).tobytes()
-    assert np.diff(samples.minutiae_offsets).tolist() == [3, 3, 0] and samples.minutiae_known.all()
+    assert np.diff(samples.minutiae_offsets).tolist() == [3, 3, 3, 0, 0]
+    assert samples.minutiae_known.all()
+    for row in range(len(samples)):
+        mnt_file = tmp_path / "minutiae" / samples.image_path(row).replace(".png", ".mnt")
+        assert samples.minutiae_of(row).tobytes() == stored_minutiae(mnt_file).tobytes()
+    assert not (tmp_path / "table" / FAILURES_LOG).exists()
     warnings = log(tmp_path / "table", WARNINGS_LOG)
-    assert "announces 5 minutiae, and 3 could be read" in warnings["1_2.png"]
-    assert "announces 2 minutiae, and 0 could be read" in warnings["1_3.png"]
+    assert sorted(warnings) == ["1_2.png", "1_3.png", "1_4.png", "1_5.png"]
+    for name, announced, there in (("1_2", 5, 3), ("1_3", 5, 3), ("1_4", 2, 0), ("1_5", 2, 0)):
+        message = f"announces {announced} minutiae, and {there} could be read"
+        assert message in warnings[f"{name}.png"]
+
+    # The training with the table and the one without it make the same
+    # minutia map of every file
+    from_table = SampleTableMinutiaMapLoader(
+        SampleTable.read(str(tmp_path / "table"), str(tmp_path / "images"))
+    )
+    from_files = FingerFlowMinutiaMapLoader(str(tmp_path / "minutiae"))
+    assert from_table.ids == from_files.ids and len(from_files.ids) == 5
+    for identifier in from_files.ids:
+        (table_map, table_weight), (file_map, file_weight) = (
+            from_table.get(identifier),
+            from_files.get(identifier),
+        )
+        assert torch.equal(table_map, file_map) and table_weight == file_weight
+        assert file_weight == (1.0 if identifier.impression < 3 else 0.0)
 
 
 def test_a_reason_that_quotes_a_file_is_cut_in_the_log_and_on_the_terminal(
