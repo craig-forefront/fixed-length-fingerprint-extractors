@@ -94,7 +94,7 @@ the person or the finger position.
   `--minutiae_dir` (every row without minutiae) or with `.mnt` files whose minutiae were drawn at random and
   written as `scripts/extract_minutiae.py` writes them. So the minutiae in these runs are not those of the prints.
 - **Nothing was run on a GPU**, and `torchrun` only on the CPU with a stand-in for the model, in runs of the
-  review of the work (the last section).
+  review of the work and of the comparison of the tables of several processes (the last section).
 - **Figures are marked**: *measured* (taken in these runs: a time, a size, a count), *calculated* (arithmetic on
   measured figures) or *read* (from the code or another document, not run). **MB means 10^6 bytes and GB
   10^9 bytes in this document.** Figures that were recorded in MiB (2^20 bytes) are converted, and marked
@@ -523,9 +523,11 @@ images, with a table as without one; `--samples` is the directory of the table. 
 it means without a table; where the table changes what one does (`--variant auto` of the range test, the
 subjects held out for validation), this section says so below. On several GPUs the training is started with
 `torchrun` in the place of `python`, as without a table ([Several GPUs](training-guide.md#several-gpus)), and
-every process reads the table (read in the script; not run on a GPU, the machine has none). Nothing compares the
-tables that the processes read, so **do not replace a table at its path while a training starts**: build the
-new table into a new directory and give that to the next training. One process reads one whole table, the one
+every process reads the table (read in the script; not run on a GPU, the machine has none). So **do not replace
+a table at its path while a training starts**: build the new table into a new directory and give that to the
+next training. A table that is replaced during the start of a process stops that process, and one that is
+replaced between the start of one process and the read of another stops all of them when they compare their
+tables, unless it holds the same rows (the next paragraph). One process reads one whole table, the one
 that was at the path when it began to read ([What a reader refuses](#the-columns)), and each process stops at
 the end of its checks if the directory at `--samples`, or the parts of the table in it, are not those that were
 there before it read the table: another directory renamed into its place, one made anew there (the old one
@@ -539,9 +541,40 @@ permissions, times or links change during the start (`chmod`, `touch`, a copy of
 as `cp -al` makes) stops it as if it were replaced: the time of the last change of its inode is what tells a
 part from one written again. (Run *review*, each with a stand-in for the model: the log, the swap file, the
 settings files and the three changes of a part in the start of one process, the settings files also with
-`torchrun` and two processes on the CPU; the last section.) A table that is replaced after one process ended
-its checks and before another began to read would still give the two processes two tables, and the checksum
-that is stored is that of the first process (read in the script).
+`torchrun` and two processes on the CPU; the last section.)
+
+**The processes of a training on several GPUs compare their tables.** A table that is replaced after one
+process ended its checks and before another began to read passes the checks of both. It is found when the
+processes are connected, before the first step: each process sends the checksum of the rows that it read
+(`samples_sha256`, the checksum that the training stores) to the others, and if these are not all the same,
+every process stops with exit status 2 and the message below. It is from a run of `torchrun --nproc_per_node=2`
+on the CPU with 8 small prints of 4 fingers: the first process read the table of the images without minutiae,
+and before the second began, a table of the same images with their minutiae was renamed into its place. Both
+processes wrote it:
+
+```
+ERROR: The sample table a/table was replaced while the training started: its processes did not all read the same table. Every process of a training reads the table by itself, and the rows that the processes of this one read have different checksums (samples_sha256): 14e89bc7057573adffdd6fe890c4363c485e2235c7934968177b7b96ccd8c46a for rank 0, 32667151237c7537e3dd2570aa80a1deca3ae78cfdf2430201653ca2fe2fa4fb for rank 1. That happens when another table is put at that path after one process has read and checked the table there and before another begins to read; with several machines, also when the path holds different tables on them. Nothing was trained. Start the training again. To train from a new table, build it into a new directory and give that one, instead of putting it in the place of a table that a training reads.
+```
+
+- **A table with the same rows** (a copy of it, or the same rows in other parts) has the same checksum, and
+  the training goes on (run with a copy).
+- **What is in `--output_dir` then.** When the processes compare their tables, the first process of a new
+  training has stored its two settings files, `training_settings.json` and `data_preparation.json`, with the
+  checksum of the table that it read, and nothing else is written: no `log.json` and no model file. A training
+  that is continued keeps its files as they were. The same command starts the training again: the settings of
+  a new training are written again at its start (run).
+- **Under `torchrun`**, torchrun itself ends with exit status 1 and lists the processes in its summary, each with
+  exit status 2 or with -15 (SIGTERM), the signal with which torchrun ends a process after another one has
+  stopped. Of four such runs, two listed one process with -15; in all four both processes had written the
+  message.
+- **On several machines** (`torchrun --nnodes`), every process reads the table at the path on its own machine:
+  the training stops in the same way if they do not all hold the same table there (read in the script).
+- **Without a table** the processes exchange nothing (run).
+
+(Run *exchange*, each with a stand-in for the model and the process group of the CPU, gloo, in the place of
+NCCL, which needs GPUs: two processes, the table replaced between the start of the first and that of the
+second by one of other rows and by a copy of it, and the same without a table, in the tests and with `torchrun
+--nproc_per_node=2`; the last section.)
 
 **On a CPU, give a smaller `--batch_size`.** With the default of 64, the variant with minutiae on the forty
 files (one batch of all 40 images in the range test, of 36 in the training, one thread) needed more memory than
@@ -825,7 +858,9 @@ images in subdirectories and the `.mnt` files in one flat directory, every row g
   the build, stop the run here and not in the first epoch. A training without a table loads no image before it
   starts its worker processes; these 100 are loaded with OpenCV working in the calling thread, so that the worker
   processes are still forked from a process without the threads of OpenCV's pool, as without a table. Last, it
-  stops if the table was replaced at its path during the start (see above). Only the first process prints. The
+  stops if the table was replaced at its path during the start (see above). On several GPUs the processes then
+  compare the checksums of the tables that they read, as soon as they are connected and before the first step,
+  and all of them stop if these differ (see above). Only the first process prints. The
   block `Resolution of ... training images` counts every training image, where a training without a table looks at
   up to 1,000.
 - **What the start cannot notice.** A file that changed and kept its size in bytes and in pixels. A changed file
@@ -1143,7 +1178,11 @@ that it read, and `--check` counts files that a build recorded as lists. The run
 marked *review* in the table. After this document, `read_mnt_file` was changed so that a line that starts with
 `#` ends the minutiae of a `.mnt` file. The one run whose outcome that changes was made again, without and with
 the change, on another machine (4 cores, no GPU, Python 3.13.18, PyTorch 2.15.0, numpy 2.5.4, pyarrow 26.0.1,
-`PYTHONPATH` set to the repository); it is marked *fix* in the table.
+`PYTHONPATH` set to the repository); it is marked *fix* in the table. Last, the processes of a training on
+several GPUs were made to compare the checksums of the tables that they read as soon as they are connected; the
+runs made with that change are marked *exchange*. They were made on the code before the change of
+`read_mnt_file`; their two tables, built again with both changes, have the same checksums, and the tests were
+run with both changes.
 
 | Section | What | Run? |
 |---------|------|------|
@@ -1172,25 +1211,30 @@ the change, on another machine (4 cores, no GPU, Python 3.13.18, PyTorch 2.15.0,
 | 8 | A file of another size that is not among the 100 images of the start | Not run |
 | 7, 8 | Worker processes that are not forked: the training (the variant with minutiae, one epoch, `--batch_size 4`, `--validation_split 0.3`, 4 worker processes) and the range test (12 steps, `--batch_size 4`, 2 worker processes) from a table of 22 image files of 10 fingers with `.mnt` files (made from the example images by a reviewer), seeded from outside as in section 7, with the start method set to `fork`, `spawn` and `forkserver` (the range test: `fork` and `spawn`) | **Run** *review*: each ended with status 0; the trainings wrote the same `model.pyt`, `best_model.pyt`, `log.json` and settings files byte for byte, the range tests the same `lr_range_test.csv`; with `spawn` and `forkserver` the start printed the warning of section 8. Python 3.11 |
 | 5, 7, 10 | A `.mnt` file without a header (one line); a build of a directory with a subdirectory that cannot be listed, in a user namespace (`unshare --user`) without the right to read it; two builds of the same 18 files in 5 parts, one `.mnt` file removed before the second, and the first table with part 0 of the second; the training of the twelve files from their table; starts from a table with a stand-in for the model, as the process of rank 0 and of rank 1, while the output of the run goes into a file in the directory of the table, while a swap file or the two settings files of a first process are written there, and while a part is changed by `chmod`, `touch` or a copy with hard links; `torchrun --nproc_per_node=2` on the CPU with the stand-in and `--output_dir` equal to `--samples`, 12 starts | **Run** *review*: the empty list and the line of the warnings log quoted in section 5; the refusal quoted in entry 2 (exit status 2, nothing written); the two builds had the same id, and the mixed table passed `--check` with the checksum of the second (entry 10); the start printed the block quoted in section 7; the starts with the output, the swap file and the settings files trained, those with a changed part stopped with the message of section 7; all 12 starts with `torchrun` trained in both processes |
+| 7 | Two processes of a training from a table of 8 small prints of 4 fingers, with a stand-in for the model and the process group of gloo: the table replaced between the start of the first process and that of the second by one of other rows (the same images with their minutiae) and by a copy of it, and the same two processes without a table; in the tests, which start the two processes themselves, and with `torchrun --nproc_per_node=2` (four times the table of other rows, once each of the others) | **Run** *exchange*: with other rows both processes stopped with exit status 2 and the message of section 7, and `--output_dir` held the two settings files of the first process and nothing else; under `torchrun`, torchrun ended with exit status 1, both processes wrote the message in each of the four runs, and two of them listed one process with -15 (SIGTERM); with the copy, and without a table, both processes trained (exit status 0) |
 | 9 | Every figure | **Run**, but those marked calculated or read: the measurements at one million rows were taken by one harness, and their main figures (the sizes, the reading, the starts to `fit`, the builder) were taken again by a second one written on its own; the reading in a process with PyTorch, the later stop point, the worker and `--check` were not |
 | 10 | The messages | **Run**, each from a run that is named there or in the rows above |
 | 10 | Entry 17 with the code of this version | **Run** with a table, and an image directory, at a path with `größe`, in processes whose file names are ASCII and ISO-8859-1; the last point (bytes that are no UTF-8) is a reviewer's finding |
 | 5, 7, 9, 10 | A training ended by `kill` or by a machine that goes down, and continued; a build of more than 250,000 files, so of more than one part (the tests write several parts with a lower limit); a sample list that names a file twice or a file that is not there (the tests of the builder cover it); a changed or damaged image file in the range test; another file system, and the memory of the batches that the main process receives; `--workers` above 1, and continuing a training, in an ASCII or ISO-8859-1 process | Not run |
-| all | Anything on a GPU; `torchrun` with the model; worker processes that are not forked beyond the small runs of the review above, none on a large table and none with Python 3.14, where `forkserver` is the default on Linux; real prints and real minutiae; any run from which an accuracy could be read | Not run |
+| all | Anything on a GPU, among it the comparison of the tables of several processes over NCCL; `torchrun` with the model, and on several machines; worker processes that are not forked beyond the small runs of the review above, none on a large table and none with Python 3.14, where `forkserver` is the default on Linux; real prints and real minutiae; any run from which an accuracy could be read | Not run |
 
 **How the scripts were started.** The scripts were started with `PYTHONPATH` set to the repository, in the
 place of the installed package, with one exception: in a copy of the repository with `pip install -e
 ".[table]"` and without `PYTHONPATH`, `--check`, the range test and the training of the twelve files ran and
 wrote the files of the runs with `PYTHONPATH` byte for byte (the range test's CSV file, and the model files and
-log of the seeded training).
+log of the seeded training). The runs marked *exchange* were made with the package installed (`pip install -e`)
+and without `PYTHONPATH`, on a machine of the same description with the same versions of Python and of the
+packages.
 
-**The tests.** The repository has 984 tests. In the environment of these runs, which holds every optional package,
-they ended with `984 passed, 1 warning`, nothing skipped, with one thread of PyTorch (the warning is PyTorch's),
-with the changes of the review of the whole (before them, 952 tests gave `952 passed, 1 warning` after the
-measurements, and again with this document and its changes to the texts of the scripts). In a new environment made
-as in Part A1 of installation.md, with the extras `dev` and `table`: `983 passed, 1 skipped` (the skipped test
-needs scikit-image); without the extra `table`: `396 passed, 178 skipped`, because the tests of the table skip
-themselves without pyarrow (three of their files count as one skipped test each).
+**The tests.** The repository has 1010 tests. In the environment of these runs, which holds every optional
+package, they ended with `1010 passed, 1 warning`, nothing skipped, with one thread of PyTorch (the warning is
+PyTorch's), with the change of `read_mnt_file` and the comparison of the tables of several processes (*fix* and
+*exchange*; before these two, 984 tests gave `984 passed, 1 warning` with the changes of the review of the whole,
+and before these, 952 tests gave `952 passed, 1 warning` after the measurements, and again with this document and
+its changes to the texts of the scripts). In a new environment made as in Part A1 of installation.md, with the
+extras `dev` and `table`: `1009 passed, 1 skipped` (the skipped test needs scikit-image); without the extra
+`table`: `414 passed, 178 skipped`, because the tests of the table skip themselves without pyarrow (three of
+their files count as one skipped test each).
 `tests/test_sample_table_optional.py` runs in every environment; without PyTorch, pyarrow and pandas it gave
 `5 passed, 4 skipped`, the four need PyTorch. Some tests skip themselves where the system differs from this one
 (none did here): where the file names of the process are not UTF-8, where its encoding has a character for every

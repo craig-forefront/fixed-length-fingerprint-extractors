@@ -48,12 +48,16 @@ class DeepPrintExtractor:
         patience: int = 0,
         use_amp: bool = True,
         learning_rate: LearningRateConfig | None = None,
+        samples_sha256: str | None = None,
     ) -> None:
         """
         Trains the model, see flx.models.model_training.train_model.
 
         learning_rate: Learning rate, warm-up, schedule and gradient clipping.
             None uses the defaults from flx/setup/config.py.
+        samples_sha256: The checksum of the sample table that the training
+            set was read from, which the processes of a training on several
+            GPUs compare before the first step; None without a table.
         """
         if not self.training_with_minutia_map:
             minutia_maps = Dataset(ConstantDataLoader((torch.tensor([]), 0.0)), fingerprints.ids)
@@ -70,6 +74,7 @@ class DeepPrintExtractor:
             patience=patience,
             use_amp=use_amp,
             learning_rate=learning_rate,
+            samples_sha256=samples_sha256,
         )
 
     def extract(self, dataset: Dataset) -> tuple[EmbeddingLoader, EmbeddingLoader]:

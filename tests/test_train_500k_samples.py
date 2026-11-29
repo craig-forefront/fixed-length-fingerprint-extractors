@@ -14,8 +14,10 @@ of the prepared image.
 
 The other tests are about what only a table can describe (other names,
 uneven numbers of impressions, gaps, missing minutiae), about every start
-that is refused, about continuing a training, about a run without a table,
-which prints what it printed before, and about using the model.
+that is refused, about continuing a training, about the processes of a
+training on several GPUs, which compare the tables that they read (two
+processes on the CPU), about a run without a table, which prints what it
+printed before, and about using the model.
 
 The tables are built by scripts/build_sample_table.py through its main(), so
 that the way from the builder to the training is what is tested; where a
@@ -34,6 +36,7 @@ import multiprocessing
 import os
 import random
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -711,8 +714,11 @@ def test_a_training_from_a_table_is_the_training_from_the_directories(
     # ... the same validation pairs, ...
     assert pairs(table_fit["validation_benchmark"]) == pairs(fit["validation_benchmark"])
     assert len(pairs(fit["validation_benchmark"])) == 2 + 2
-    # ... and the same options of the training
-    assert sorted(table_fit) == sorted(fit)
+    # ... and the same options of the training. Table mode adds the checksum
+    # of the table, which the processes of a training on several GPUs
+    # compare once they are connected.
+    assert sorted(table_fit) == sorted([*fit, "samples_sha256"])
+    assert table_fit["samples_sha256"] == corpus.table.checksum
     for name in ("num_epochs", "patience", "learning_rate"):
         assert table_fit[name] == fit[name], name
     rate = table_fit["learning_rate"]
@@ -3009,16 +3015,18 @@ def test_a_table_that_is_replaced_while_the_training_starts_stops_it(
     train_500k, grid_set, tmp_path, monkeypatch, capsys, rank, how
 ):
     """
-    Every process of a training reads the table by itself, and nothing
-    compares what they read. A table that is replaced at its path while the
-    processes start can give them two tables: the old directory renamed away
-    and a new one renamed into its place, as the builder publishes a table;
-    the old one removed and a new one copied to the path, where the new
-    directory and its files can get the inode numbers of the old ones back;
-    or the part of the table written again in its place, under its name. So
-    every process looks at the end of its start whether the directory at
-    --samples and the parts of the table in it are those that were there
-    before it read the table, and stops if not, before anything is written.
+    Every process of a training reads the table by itself. A table that is
+    replaced at its path while the processes start can give them two
+    tables: the old directory renamed away and a new one renamed into its
+    place, as the builder publishes a table; the old one removed and a new
+    one copied to the path, where the new directory and its files can get
+    the inode numbers of the old ones back; or the part of the table written
+    again in its place, under its name. So every process looks at the end of
+    its start whether the directory at --samples and the parts of the table
+    in it are those that were there before it read the table, and stops if
+    not, before anything is written. (A table that is replaced after one
+    process ended its start and before another began to read is found when
+    the processes are connected; see the tests of several processes below.)
     """
     monkeypatch.setenv("RANK", rank)
     os.symlink(grid_set / "images", tmp_path / "images")
@@ -3202,6 +3210,316 @@ def test_a_file_that_is_no_part_of_the_table_does_not_stop_the_start(
     assert len(fake.fits) == 1
     if written.startswith("the settings"):
         assert {"training_settings.json", "data_preparation.json"} <= set(os.listdir(table_dir))
+
+
+# ---------------------------------------------------------------------------
+# Several processes: they compare the tables that they read
+# ---------------------------------------------------------------------------
+
+# A process of a training on several GPUs as torchrun starts it, on the CPU:
+# scripts/train_500k.py with a model that trains nothing. Its arguments are a
+# file that it makes when its start is over and the options of the script.
+# The process group is that of the CPU, gloo, where train_model asks for
+# NCCL, which needs GPUs, and DistributedDataParallel is given no GPU numbers,
+# which it takes for a model on a GPU only. Every exchange of objects between
+# the processes is printed.
+TORCHRUN_PROCESS = """
+import functools
+import importlib.util
+import json
+import os
+import sys
+
+import torch
+import torch.distributed
+from torch.nn.parallel import DistributedDataParallel
+
+from flx.extractor.fixed_length_extractor import DeepPrintExtractor
+from flx.models import model_training, torch_helpers
+from flx.models.model_training import TrainingLog, TrainingLogEntry
+
+reached, arguments = sys.argv[1], sys.argv[2:]
+model_training.setup_distributed = functools.partial(
+    torch_helpers.setup_distributed, backend="gloo"
+)
+model_training.wrap_model_ddp = DistributedDataParallel
+all_gather_object = torch.distributed.all_gather_object
+
+
+def all_gather_object_that_says_so(objects, obj, *args, **kwargs):
+    all_gather_object(objects, obj, *args, **kwargs)
+    print("all_gather_object", json.dumps(objects), flush=True)
+
+
+torch.distributed.all_gather_object = all_gather_object_that_says_so
+
+
+class Model:
+    # Its fit is that of the model with a model and a loss that train
+    # nothing: train_model connects the processes and, with no epoch to
+    # train, goes through its start together with the other process. Then
+    # the first process writes the epochs as the fake of the tests does.
+    def fit(self, out_dir, num_epochs, **kwargs):
+        print("fit", json.dumps(sorted(kwargs)), flush=True)
+        open(reached, "w").close()
+        model, loss = torch.nn.Linear(1, 1), torch.nn.Linear(1, 1)
+        DeepPrintExtractor(False, model, loss).fit(out_dir=out_dir, num_epochs=0, **kwargs)
+        if os.environ["RANK"] == "0":
+            log = TrainingLog(os.path.join(out_dir, "log.json"))
+            for epoch in range(len(log) + 1, num_epochs + 1):
+                log.add_entry(TrainingLogEntry(epoch, 5.0 - epoch, {}, 0.1, None, 1e-4))
+                for name in ("model.pyt", "best_model.pyt"):
+                    with open(os.path.join(out_dir, name), "w") as file:
+                        file.write(str(epoch))
+
+
+spec = importlib.util.spec_from_file_location("train_500k", "scripts/train_500k.py")
+train_500k = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(train_500k)
+for name in dir(train_500k):
+    if name.startswith("get_DeepPrint_"):
+        setattr(train_500k, name, lambda *args, **kwargs: Model())
+sys.argv = ["train_500k.py", *arguments]
+train_500k.main()
+"""
+
+
+def two_processes(directory, *options, between=lambda: None, timeout: float = 120) -> list:
+    """
+    Starts scripts/train_500k.py with the options as the processes of rank 0
+    and rank 1 of a training on several GPUs (TORCHRUN_PROCESS), one after
+    the other: the second when the start of the first is over and the first
+    waits for it in train_model. `between` is called in that moment.
+    Returns a CompletedProcess for each, in the order of their ranks.
+    """
+    with socket.socket() as probe:
+        # A free port for the store of the process group, which rank 0 opens
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    # Not what torchrun gives its own processes, where it runs the tests: with
+    # it, rank 0 would look for the store of torchrun instead of opening one
+    environment = {
+        name: value for name, value in os.environ.items() if not name.startswith("TORCHELASTIC_")
+    }
+    environment.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), WORLD_SIZE="2")
+    processes = []
+
+    def start(rank: int) -> str:
+        reached = str(directory / f"the start of rank {rank} is over")
+        processes.append(
+            subprocess.Popen(
+                [sys.executable, "-c", TORCHRUN_PROCESS, reached, *map(str, options)],
+                cwd=dirname(SCRIPTS_DIR),
+                env=dict(environment, RANK=str(rank), LOCAL_RANK=str(rank)),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        )
+        return reached
+
+    try:
+        reached = start(0)
+        deadline = time.monotonic() + timeout
+        while not exists(reached):
+            assert processes[0].poll() is None, processes[0].communicate()
+            assert time.monotonic() < deadline, "The start of the process of rank 0 did not end"
+            time.sleep(0.05)
+        between()
+        start(1)
+        done = []
+        for process in processes:
+            output, error = process.communicate(timeout=timeout)
+            done.append(
+                subprocess.CompletedProcess(process.args, process.returncode, output, error)
+            )
+        return done
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
+
+def process_options(root) -> list:
+    """The options of a training from the table root/table, as run_table gives them."""
+    return [
+        *("--dataset_dir", root / "images", "--samples", root / "table"),
+        *("--output_dir", root / "model", "--num_epochs", 2, *NO_VALIDATION),
+    ]
+
+
+# The keywords with which main() calls fit besides out_dir and num_epochs, as
+# it called it before there were tables
+FIT_KEYWORDS = [
+    "fingerprints",
+    "labels",
+    "learning_rate",
+    "minutia_maps",
+    "patience",
+    "validation_benchmark",
+    "validation_fingerprints",
+]
+
+
+def tables_that_differ(table, by_rank: str) -> str:
+    """The refusal of a start whose processes read tables of other rows, on one line."""
+    return (
+        f"ERROR: The sample table {table} was replaced while the training started: its processes "
+        "did not all read the same table. Every process of a training reads the table by itself, "
+        "and the rows that the processes of this one read have different checksums "
+        f"(samples_sha256): {by_rank}. That happens when another table is put at that path after "
+        "one process has read and checked the table there and before another begins to read; "
+        "with several machines, also when the path holds different tables on them. Nothing was "
+        "trained. Start the training again. To train from a new table, build it into a new "
+        "directory and give that one, instead of putting it in the place of a table that a "
+        "training reads."
+    )
+
+
+def renamed_into_its_place(root) -> None:
+    """root/new table takes the place of root/table, as the builder publishes a table."""
+    os.rename(root / "table", root / "old table")
+    os.rename(root / "new table", root / "table")
+
+
+def test_processes_that_read_two_tables_stop_before_the_first_step(
+    train_500k, builder, grid_set, tmp_path, monkeypatch
+):
+    """
+    A table that is replaced at its path after one process of a training on
+    several GPUs ended its start, and before another began to read, gives
+    them two tables, and each process finds its own unchanged during its
+    start. Two processes with the process group of gloo: the first ends its
+    start and waits in train_model for the second; then the table is
+    replaced, as the builder publishes a table (renamed into its place), by
+    one of the same images with their minutiae, and the second reads that
+    one. Once they are connected, they exchange the checksums of what they
+    read, and both stop with the exit status 2 and the message. Nothing was
+    written to --output_dir after the start of the first process: what is
+    there are the two settings files that it stored, with the checksum of
+    the table that it read, and the same command, started again, trains.
+    """
+    os.symlink(grid_set / "images", tmp_path / "images")
+    assert build(builder, tmp_path) == 0  # the images without their minutiae
+    shutil.copytree(grid_set / "table", tmp_path / "new table")  # and with them
+    old, new = (
+        SampleTable.read(str(tmp_path / name), str(tmp_path / "images")).checksum
+        for name in ("table", "new table")
+    )
+    assert old != new
+    written = {}
+
+    def replace_the_table():
+        written.update(snapshot(tmp_path / "model"))
+        renamed_into_its_place(tmp_path)
+
+    processes = two_processes(tmp_path, *process_options(tmp_path), between=replace_the_table)
+    for rank, process in enumerate(processes):
+        assert process.returncode == 2, process.stderr
+        # What comes before the message is not of the script (a warning of
+        # the process group about an address)
+        error = " ".join(process.stderr.split())
+        assert error[error.index("ERROR: ") :] == tables_that_differ(
+            tmp_path / "table", f"{old} for rank 0, {new} for rank 1"
+        ), rank
+        assert "Traceback" not in process.stderr
+        # Each process got the checksums of both, and trained nothing
+        lines = process.stdout.splitlines()
+        assert f"all_gather_object {json.dumps([old, new])}" in lines
+        assert not any(line.startswith("Training complete") for line in lines)
+    # Nothing more is in --output_dir than what the first process had written
+    # when it waited for the second: its settings files
+    assert snapshot(tmp_path / "model") == written
+    assert sorted(written) == ["data_preparation.json", "training_settings.json"]
+    assert stored_settings(tmp_path)["preparation"]["samples_sha256"] == old
+    # The same command again, with the table that is at the path now, trains
+    # (in one process, the first, which stores the settings)
+    monkeypatch.setenv("RANK", "0")
+    fake = run_table(train_500k, monkeypatch, tmp_path, *NO_VALIDATION)
+    assert len(fake.fits) == 1
+    assert stored_settings(tmp_path)["preparation"]["samples_sha256"] == new
+
+
+def test_processes_that_read_the_same_rows_compare_them_and_train(grid_set, tmp_path):
+    """
+    The control of the test above: in the same moment the table is replaced
+    by a copy of it, another directory with the same rows. That is the same
+    table for the training: the model is given the checksum of the table,
+    both processes exchange it once, find the same, and train.
+    """
+    os.symlink(grid_set / "images", tmp_path / "images")
+    for name in ("table", "new table"):
+        shutil.copytree(grid_set / "table", tmp_path / name)
+    checksum = SampleTable.read(str(tmp_path / "table"), str(tmp_path / "images")).checksum
+    processes = two_processes(
+        tmp_path, *process_options(tmp_path), between=lambda: renamed_into_its_place(tmp_path)
+    )
+    for process in processes:
+        assert process.returncode == 0, process.stderr
+        lines = process.stdout.splitlines()
+        assert f"fit {json.dumps(sorted([*FIT_KEYWORDS, 'samples_sha256']))}" in lines
+        exchanges = [line for line in lines if line.startswith("all_gather_object")]
+        assert exchanges == [f"all_gather_object {json.dumps([checksum, checksum])}"]
+    lines = processes[0].stdout.splitlines()
+    assert "Training complete! 2 epoch(s) trained in this run, 2 in the log." in lines
+    assert stored_settings(tmp_path)["preparation"]["samples_sha256"] == checksum
+
+
+def test_a_training_without_a_table_exchanges_nothing(train_500k, grid_set, tmp_path, monkeypatch):
+    """
+    A training without a table has no table to compare. Its model is given
+    the keywords that it was given before there were tables, and no
+    checksum, and train_model exchanges nothing, also between two processes
+    that are connected, which train.
+    """
+    with_minutiae = ["--minutiae_dir", grid_set / "minutiae", *GRID_OPTIONS]
+    options = ["--dataset_dir", grid_set / "images", *with_minutiae]
+    options += ["--output_dir", tmp_path / "model", "--num_epochs", 2]
+    processes = two_processes(tmp_path, *options)
+    for process in processes:
+        assert process.returncode == 0, process.stderr
+        lines = process.stdout.splitlines()
+        assert f"fit {json.dumps(FIT_KEYWORDS)}" in lines
+        assert not any(line.startswith("all_gather_object") for line in lines)
+    lines = processes[0].stdout.splitlines()
+    assert "Training complete! 2 epoch(s) trained in this run, 2 in the log." in lines
+    # Control: from a table, the model is given the checksum of the table
+    (fit,) = run_table(
+        train_500k, monkeypatch, grid_set, *NO_VALIDATION, output=tmp_path / "from a table"
+    ).fits
+    table = SampleTable.read(str(grid_set / "table"), str(grid_set / "images"))
+    assert fit["samples_sha256"] == table.checksum
+    (fit,) = run_directory(
+        train_500k, monkeypatch, grid_set, *with_minutiae, output=tmp_path / "without a table"
+    ).fits
+    assert sorted(fit) == sorted([*FIT_KEYWORDS, "num_epochs"])
+
+
+@pytest.mark.parametrize(
+    "checksums, by_rank",
+    [
+        (["a", "b"], "a for rank 0, b for rank 1"),
+        (["b", "a", "a"], "b for rank 0, a for ranks 1 and 2"),
+        (["a", "b", "a", "a"], "a for ranks 0, 2 and 3, b for rank 1"),
+        (["a", "b", "c", "a"], "a for ranks 0 and 3, b for rank 1, c for rank 2"),
+        (["a"] * 4 + ["b"] * 2 + ["a"] * 2, "a for ranks 0 to 3, 6 and 7, b for ranks 4 and 5"),
+    ],
+)
+def test_the_message_names_the_ranks_that_read_each_table(train_500k, checksums, by_rank):
+    """
+    With more processes than two the message names them by the table that
+    they read: every checksum once, with the ranks of the processes that
+    read it, three or more ranks in a row as a range.
+    """
+    error = train_500k.SampleTablesDifferError(checksums)
+    assert error.checksums == checksums
+    assert str(error) == (
+        "The processes of this training did not all read the same sample table: the rows that "
+        f"they read have different checksums (samples_sha256): {by_rank}."
+    )
+    message = train_500k.describe_tables_that_differ("a/table", error)
+    assert f"ERROR: {message}" == tables_that_differ("a/table", by_rank)
 
 
 # ---------------------------------------------------------------------------

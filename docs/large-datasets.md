@@ -71,7 +71,10 @@ in the code (`setup_distributed` and `wrap_model_ddp` in `flx/models/torch_helpe
   saved.
 - Every process scans the dataset directory and builds the identifier lists itself (with a sample table it reads
   the table and lists the image directories), see
-  [Above about one million subjects](#above-about-one-million-subjects).
+  [Above about one million subjects](#above-about-one-million-subjects). With a table, the processes compare the
+  checksums of the tables that they read as soon as they are connected, and all of them stop before the first
+  step if these differ ([sample-table.md](sample-table.md#the-range-test-and-the-training-from-a-table); this
+  comparison was run on the CPU).
 - The same command again continues the training; a new `--output_dir` starts a new one
   ([Step 7](training-guide.md#step-7-continue-a-training-or-start-again)).
 
