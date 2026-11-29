@@ -174,7 +174,7 @@ extractor comparison tools; no document, test or module uses them.
 python -m pytest -q
 ```
 
-992 tests, CPU only. Without the package pyarrow (`pip install -e ".[table]"`) the tests of the sample table
+1010 tests, CPU only. Without the package pyarrow (`pip install -e ".[table]"`) the tests of the sample table
 skip themselves, and one test is skipped if the package `scikit-image` is not installed. `pytest` is one of the
 optional tools ([docs/installation.md](docs/installation.md)).
 

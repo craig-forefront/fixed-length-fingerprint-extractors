@@ -1180,7 +1180,9 @@ marked *review* in the table. After this document, `read_mnt_file` was changed s
 the change, on another machine (4 cores, no GPU, Python 3.13.18, PyTorch 2.15.0, numpy 2.5.4, pyarrow 26.0.1,
 `PYTHONPATH` set to the repository); it is marked *fix* in the table. Last, the processes of a training on
 several GPUs were made to compare the checksums of the tables that they read as soon as they are connected; the
-runs made with that change are marked *exchange*.
+runs made with that change are marked *exchange*. They were made on the code before the change of
+`read_mnt_file`; their two tables, built again with both changes, have the same checksums, and the tests were
+run with both changes.
 
 | Section | What | Run? |
 |---------|------|------|
@@ -1224,14 +1226,15 @@ log of the seeded training). The runs marked *exchange* were made with the packa
 and without `PYTHONPATH`, on a machine of the same description with the same versions of Python and of the
 packages.
 
-**The tests.** The repository has 992 tests. In the environment of these runs, which holds every optional package,
-they ended with `992 passed, 1 warning`, nothing skipped, with one thread of PyTorch (the warning is PyTorch's),
-with the comparison of the tables of several processes (*exchange*; before it, 984 tests gave `984 passed, 1
-warning` with the changes of the review of the whole, and before these, 952 tests gave `952 passed, 1 warning`
-after the measurements, and again with this document and its changes to the texts of the scripts). In a new
-environment made as in Part A1 of installation.md, with the extras `dev` and `table`: `991 passed, 1 skipped` (the
-skipped test needs scikit-image); without the extra `table`: `396 passed, 178 skipped`, because the tests of the
-table skip themselves without pyarrow (three of their files count as one skipped test each).
+**The tests.** The repository has 1010 tests. In the environment of these runs, which holds every optional
+package, they ended with `1010 passed, 1 warning`, nothing skipped, with one thread of PyTorch (the warning is
+PyTorch's), with the change of `read_mnt_file` and the comparison of the tables of several processes (*fix* and
+*exchange*; before these two, 984 tests gave `984 passed, 1 warning` with the changes of the review of the whole,
+and before these, 952 tests gave `952 passed, 1 warning` after the measurements, and again with this document and
+its changes to the texts of the scripts). In a new environment made as in Part A1 of installation.md, with the
+extras `dev` and `table`: `1009 passed, 1 skipped` (the skipped test needs scikit-image); without the extra
+`table`: `414 passed, 178 skipped`, because the tests of the table skip themselves without pyarrow (three of
+their files count as one skipped test each).
 `tests/test_sample_table_optional.py` runs in every environment; without PyTorch, pyarrow and pandas it gave
 `5 passed, 4 skipped`, the four need PyTorch. Some tests skip themselves where the system differs from this one
 (none did here): where the file names of the process are not UTF-8, where its encoding has a character for every
